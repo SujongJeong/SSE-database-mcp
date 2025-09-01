@@ -1,0 +1,20 @@
+[tool.ruff]
+line-length = 100
+
+[project]
+name = "mysql-mcp-sse"
+version = "0.1.0"
+description = "MCP-compliant SSE server for safe MySQL querying"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "dave" }]
+dependencies = [
+    "mcp>=1.13.0",
+    "mysql-connector-python>=9.0.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+mysql-mcp-sse = "mcp_server.main:run"
+
+

@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+from typing import Dict, Any
+from mcp.server.fastmcp import FastMCP
+
+from .config import MySQLConfig
+from .db import create_connection
+
+
+def _convert_show_to_select(sql: str, database: str) -> str:
+    """SHOW 명령어를 information_schema 쿼리로 변환"""
+    sql_lower = sql.strip().lower()
+    
+    if "show tables" in sql_lower:
+        return f"SELECT table_name FROM information_schema.tables WHERE table_schema = '{database}' AND table_type = 'BASE TABLE'"
+    elif "show databases" in sql_lower:
+        return "SELECT schema_name FROM information_schema.schemata"
+    elif "show columns" in sql_lower or "show fields" in sql_lower:
+        # SHOW COLUMNS FROM table_name 형식 파싱
+        parts = sql.strip().split()
+        if len(parts) >= 4 and parts[2].lower() == "from":
+            table_name = parts[3].strip("`'\"")
+            return f"SELECT column_name, data_type, is_nullable, column_key, column_default, extra FROM information_schema.columns WHERE table_schema = '{database}' AND table_type = 'BASE TABLE' ORDER BY ordinal_position"
+    
+    return sql  # 변환할 수 없는 경우 원본 반환
+
+
+def _extract_table_name(sql: str) -> str:
+    """INSERT INTO table_name 형식에서 테이블명 추출"""
+    sql_lower = sql.lower()
+    if "insert into" in sql_lower:
+        parts = sql.split()
+        for i, part in enumerate(parts):
+            if part.lower() == "into":
+                if i + 1 < len(parts):
+                    return parts[i + 1].strip("`'\"")
+    return "unknown_table"
+
+
+def register_tools(app: FastMCP, cfg: MySQLConfig) -> None:
+    @app.tool()
+    def execute_query(sql: str) -> Dict[str, Any]:
+        """Execute any SQL query (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, etc.)
+        
+        Returns:
+            - SELECT: {columns: [...], rows: [[...], ...]}
+            - DML/DDL: {affected_rows: n, last_insert_id?: id}
+        """
+        if not sql.strip():
+            raise ValueError("Empty SQL query")
+        
+        conn = None
+        cursor = None
+        try:
+            # 매번 새로운 커넥션 생성으로 이전 결과 상태 방지
+            conn = create_connection(cfg)
+            cursor = conn.cursor()
+            
+            # SHOW 명령어를 information_schema 쿼리로 자동 변환
+            original_sql = sql
+            if sql.strip().lower().startswith('show'):
+                sql = _convert_show_to_select(sql, cfg.database)
+                # 변환된 쿼리로 재실행
+                cursor.execute(sql)
+            else:
+                cursor.execute(sql)
+            
+            # INSERT 처리 (단순화된 로직 + 중복 방지)
+            if sql.strip().lower().startswith('insert'):
+                print(f"DEBUG: INSERT 시작 - SQL: {sql}")
+                print(f"DEBUG: 데이터베이스: {cfg.database}")
+                
+                # 중복 체크 (INSERT INTO table (col1, col2, col3) VALUES (val1, val2, val3) 형식 파싱)
+                try:
+                    table_name = _extract_table_name(original_sql)
+                    if table_name != "unknown_table":
+                        # VALUES 부분 추출하여 중복 체크
+                        if "values" in sql.lower():
+                            # VALUES 이후 부분에서 실제 값 추출
+                            values_start = sql.lower().find("values") + 6
+                            values_part = sql[values_start:].strip()
+                            
+                            # 괄호 안의 값들을 파싱
+                            if "(" in values_part and ")" in values_part:
+                                # 첫 번째 괄호 쌍 찾기
+                                start = values_part.find("(") + 1
+                                end = values_part.find(")")
+                                if start > 0 and end > start:
+                                    values_str = values_part[start:end]
+                                    # 값들을 쉼표로 분리하고 따옴표 제거
+                                    values = [v.strip().strip("'\"") for v in values_str.split(",")]
+                                    
+                                    # 컬럼명 추출 (INSERT INTO table (col1, col2, col3) 부분)
+                                    columns_start = sql.lower().find("(")
+                                    columns_end = sql.lower().find(")")
+                                    if columns_start > 0 and columns_end > columns_start:
+                                        columns_str = sql[columns_start + 1:columns_end]
+                                        columns = [c.strip().strip("`'\"") for c in columns_str.split(",")]
+                                        
+                                        # 중복 체크 쿼리 생성 (country, city 기준)
+                                        if "country" in columns and "city" in columns:
+                                            country_idx = columns.index("country")
+                                            city_idx = columns.index("city")
+                                            
+                                            if len(values) > max(country_idx, city_idx):
+                                                country_val = values[country_idx]
+                                                city_val = values[city_idx]
+                                                
+                                                # 중복 체크
+                                                check_sql = f"SELECT COUNT(*) FROM `{table_name}` WHERE country = '{country_val}' AND city = '{city_val}'"
+                                                print(f"DEBUG: 중복 체크 SQL: {check_sql}")
+                                                
+                                                cursor.execute(check_sql)
+                                                existing_count = cursor.fetchone()[0]
+                                                
+                                                if existing_count > 0:
+                                                    print(f"DEBUG: 중복 데이터 발견 - {country_val}, {city_val} (기존 {existing_count}개)")
+                                                    return {
+                                                        "error": f"중복 데이터: {country_val}, {city_val}는 이미 존재합니다",
+                                                        "duplicate": True,
+                                                        "existing_count": existing_count
+                                                    }
+                                                else:
+                                                    print(f"DEBUG: 중복 없음 - {country_val}, {city_val} 추가 가능")
+                except Exception as e:
+                    print(f"DEBUG: 중복 체크 실패: {e}")
+                    # 중복 체크 실패 시에도 INSERT 진행
+                
+                # INSERT 실행
+                cursor.execute(sql)
+                affected = cursor.rowcount
+                last_id = getattr(cursor, "lastrowid", None)
+                
+                print(f"DEBUG: INSERT 결과 - affected: {affected}, last_id: {last_id}")
+                
+                # 명시적 커밋 실행 (중요!)
+                conn.commit()
+                print(f"DEBUG: INSERT 커밋 완료")
+                
+                # 즉시 데이터 확인
+                try:
+                    table_name = _extract_table_name(original_sql)
+                    if table_name != "unknown_table":
+                        cursor.execute(f"SELECT COUNT(*) FROM `{table_name}`")
+                        count = cursor.fetchone()[0]
+                        print(f"DEBUG: 테이블 '{table_name}' 총 행 수: {count}")
+                        
+                        # 마지막 INSERT된 데이터 확인
+                        if last_id:
+                            cursor.execute(f"SELECT * FROM `{table_name}` WHERE id = {last_id}")
+                            last_row = cursor.fetchone()
+                            print(f"DEBUG: 마지막 INSERT된 데이터: {last_row}")
+                except Exception as e:
+                    print(f"DEBUG: 데이터 확인 실패: {e}")
+                
+                result = {"affected_rows": affected, "last_insert_id": last_id}
+                print(f"DEBUG: INSERT 완료 - 반환 결과: {result}")
+                return result
+            
+            # UPDATE/DELETE 처리
+            elif sql.strip().lower().startswith(('update', 'delete')):
+                affected = cursor.rowcount
+                print(f"DEBUG: {sql.split()[0].upper()} 결과 - affected: {affected}")
+                
+                # 명시적 커밋 실행
+                conn.commit()
+                print(f"DEBUG: {sql.split()[0].upper()} 커밋 완료")
+                
+                return {"affected_rows": affected}
+            
+            # SELECT인 경우 결과 반환 (SHOW 변환 포함)
+            elif sql.strip().lower().startswith('select'):
+                columns = [desc[0] for desc in cursor.description] if cursor.description else []
+                rows = cursor.fetchall()  # 결과를 완전히 읽기
+                
+                # SHOW 명령어 변환 시 원래 컬럼명으로 매핑
+                if original_sql.strip().lower().startswith('show'):
+                    if "tables" in original_sql.lower():
+                        columns = ["Tables_in_database"]
+                    elif "databases" in original_sql.lower():
+                        columns = ["Database"]
+                    elif "columns" in original_sql.lower() or "fields" in original_sql.lower():
+                        columns = ["Field", "Type", "Null", "Key", "Default", "Extra"]
+                
+                print(f"DEBUG: SELECT 결과 - 컬럼: {columns}, 행 수: {len(rows)}")
+                return {"columns": columns, "rows": [list(r) for r in rows]}
+            
+            # 기타 쿼리 (CREATE, DROP 등)
+            else:
+                affected = cursor.rowcount
+                last_id = getattr(cursor, "lastrowid", None)
+                result = {"affected_rows": affected}
+                if last_id is not None and last_id != 0:
+                    result["last_insert_id"] = last_id
+                return result
+                
+        except Exception as e:
+            print(f"DEBUG: 에러 발생: {str(e)}")
+            return {"error": str(e), "error_type": type(e).__name__}
+        finally:
+            # 커서와 커넥션을 확실히 정리
+            if cursor:
+                try:
+                    cursor.close()
+                except:
+                    pass
+            if conn:
+                try:
+                    conn.close()
+                except:
+                    pass
+
+
